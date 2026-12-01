@@ -1,0 +1,29 @@
+# Bases de données SQLite (> 100 Mo, hors Git)
+*.db
+*.db-wal
+*.db-shm
+
+# Binaire compilé (publié via GitHub Releases / Zenodo)
+*.qvec
+
+# Builds Rust, Node & Python
+qvec-toolchain/target/
+node_modules/
+__pycache__/
+*.pyc
+
+# Fichiers de prévisualisation et debug générés localement
+*.svg
+waqf_curation_tool.html
+review_72_v4.html
+final_33_gallery.html
+compare_pages.html
+audit_preview.html
+audit_604_summary.html
+check_saktah.html
+check_la.html
+rdo_sweep_page_*.html
+rdo_test_page_*.html
+cubic_benchmark_page_*.html
+preview_waqf_glyphs.html
+waqf_rejected*.json

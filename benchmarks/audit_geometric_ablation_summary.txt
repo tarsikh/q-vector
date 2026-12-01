@@ -1,0 +1,2 @@
+Track A (25707 arch): Chamfer=15.24 UPM (0.287px), HD95=50.76 UPM, IoU192=90.75%, SSIM192=0.9498
+Track B (84109 mots): Chamfer=72.87 UPM (1.370px), HD95=185.95 UPM, IoU_aligned=49.10%

@@ -1,0 +1,30 @@
+Q-Vector (qcf4_lite.qvec)
+Copyright 2026 Tarsikh Team (https://tarsikh.com/research)
+
+This product includes software developed by the Tarsikh Team, licensed under
+the Apache License, Version 2.0.
+
+===========================================================================
+KFGQPC PROVENANCE & SACRED TEXT NOTICE (qcf4_lite.qvec)
+===========================================================================
+The compiled binary artifact `qcf4_lite.qvec` (and its underlying vector
+outline geometry) is derived from the official QCF V4 Madinah Mushaf fonts
+published by the King Fahd Glorious Quran Printing Complex (KFGQPC),
+Madinah, Saudi Arabia.
+
+The Apache-2.0 license applies strictly to the Q-Vector source code,
+toolchain, and binary format specification. The Quranic calligraphic
+outlines inside `qcf4_lite.qvec` remain subject to KFGQPC provenance terms:
+  - Strict non-alteration of the sacred Quranic text and diacritics;
+  - Free distribution and non-commercial / respectful use in accordance
+    with KFGQPC guidelines.
+
+===========================================================================
+THIRD-PARTY ACKNOWLEDGMENTS
+===========================================================================
+- Zstandard (zstd) — BSD License (Meta Platforms, Inc.)
+- fzstd — MIT License (Arjun Barrett)
+- rusqlite — MIT License (The rusqlite developers)
+- opentype.js — MIT License (Frederik De Bleser)
+- NumPy — BSD-3-Clause License (NumPy Developers)
+- Pillow — MIT-CMU License (Jeffrey A. Clark and contributors)
