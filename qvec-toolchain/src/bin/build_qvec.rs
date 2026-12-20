@@ -8,9 +8,16 @@ use std::path::Path;
 use std::time::Instant;
 
 const MAGIC: &[u8; 4] = b"QVEC";
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 
-// En-tête v6 : 80 octets stricts (alignement 4 octets garanti pour TypedArrays JS)
+const WTYPE_WORD: u8 = 0;
+const WTYPE_END: u8 = 1;
+const WTYPE_QUARTER: u8 = 2;
+const WTYPE_SAJDAH: u8 = 3;
+const WTYPE_SURAH_HEADER: u8 = 4;
+const WTYPE_BISMILLAH: u8 = 5;
+
+// En-tête v7 : 80 octets stricts (alignement 4 octets garanti pour TypedArrays JS)
 #[repr(C, packed)]
 struct QVecHeader {
     magic: [u8; 4],
@@ -19,19 +26,19 @@ struct QVecHeader {
     total_archetypes: u32,
     total_layout_words: u32,
     total_waqfs: u32,
-    max_mushaf_word_id: u32,
+    total_ayahs: u32,
     upm: u16,
     flags: u16,
     page_index_offset: u32,
     glyph_index_offset: u32,
     waqf_glyphs_offset: u32,
     geom_data_offset: u32,
-    word_lookup_offset: u32,
+    layout_meta_offset: u32,
     layout_data_offset: u32,
     compressed_geom_size: u32,
     uncompressed_geom_size: u32,
-    compressed_lookup_size: u32,
-    uncompressed_lookup_size: u32,
+    compressed_meta_size: u32,
+    uncompressed_meta_size: u32,
     padding: [u8; 12],
 }
 
@@ -48,9 +55,24 @@ struct PageIndexEntry {
 #[derive(Clone, Copy)]
 struct PackedWordInstance {
     archetype_id: u16,
-    packed_meta: u16,
+    packed_meta: u16, // bits 0..3: line (1..15) | 4..9: pos | 10..12: waqf (0..5) | 13..15: word_type (0..5)
     anchor_x: i16,
     anchor_y: i16,
+}
+
+struct TempItem {
+    dense_id: u16,
+    line: u8,
+    pos: u8,
+    wtype: u8,
+    waqf_code: u8,
+    ax: i16,
+    ay: i16,
+    surah_num: u16,
+    verse_num: u16,
+    ayah_or_surah: u16,
+    word_idx: u8,
+    adv_w: f64,
 }
 
 fn encode_zigzag(n: i32) -> u32 {
@@ -136,7 +158,7 @@ fn encode_path_json(path_json: &str) -> (Vec<u8>, Vec<u8>) {
 fn main() -> Result<(), Box<dyn Error>> {
     let t0 = Instant::now();
     println!("=====================================================================================");
-    println!(" 🚀 COMPILATEUR QVEC v6 (INDEX DIRECT MUSHAF_WORD_ID POUR TARSIKH)");
+    println!(" 🚀 COMPILATEUR QVEC v7 AUTONOME (100% QCF V4 1441H — SANS MUSHAF_WORDS / PAGES)");
     println!("=====================================================================================");
 
     let db_path = Path::new("../qcf_tol_3levels.db");
@@ -144,10 +166,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // 1. EXTRACTION & MAPPING DENSE DES ARCHÉTYPES
     println!("-> [1/5] Extraction des archétypes de texte...");
-    let mut stmt = conn.prepare("SELECT archetype_id, advance_width, optimized_path_commands FROM archetype_glyphs ORDER BY archetype_id ASC;")?;
+    let mut stmt = conn.prepare(
+        "SELECT archetype_id, advance_width, optimized_path_commands FROM archetype_glyphs ORDER BY archetype_id ASC;"
+    )?;
     let mut glyph_offsets: Vec<u32> = Vec::new();
     let mut uncompressed_geom = Vec::new();
     let mut id_to_dense: HashMap<u32, u16> = HashMap::new();
+    let mut dense_to_adv: HashMap<u16, f64> = HashMap::new();
 
     let mut rows = stmt.query([])?;
     let mut dense_counter = 0u16;
@@ -158,6 +183,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let path_json: String = row.get(2)?;
 
         id_to_dense.insert(db_id, dense_counter);
+        dense_to_adv.insert(dense_counter, adv_w);
         glyph_offsets.push(uncompressed_geom.len() as u32);
         dense_counter += 1;
 
@@ -185,111 +211,245 @@ fn main() -> Result<(), Box<dyn Error>> {
         waqf_glyphs_bytes.extend_from_slice(&coords);
     }
 
-    // 3. EXTRACTION DE LA TABLE DIRECTE MUSHAF_WORD_ID -> (ARCHETYPE + WAQF) POUR TARSIKH
-    println!("-> [3/5] Construction de l'index direct mushaf_word_id (O(1) pour Tarsikh)...");
-    let max_mw_id: u32 = conn.query_row(
-        "SELECT COALESCE(MAX(mushaf_word_id), 0) FROM mushaf_layout_optimized;",
-        [],
-        |r| r.get(0)
-    )?;
-    let n_lookup = (max_mw_id as usize) + 1;
-
-    // Colonnes séparées (16-bits en premier pour alignement parfait en JavaScript Int16Array/Uint16Array)
-    let mut lk_arch_ids = vec![0xFFFFu16; n_lookup];
-    let mut lk_ax = vec![0i16; n_lookup];
-    let mut lk_ay = vec![0i16; n_lookup];
-    let mut lk_waqf = vec![0u8; n_lookup];
-
-    let mut stmt_lk = conn.prepare(
-        "SELECT m.mushaf_word_id, m.archetype_id,
-                COALESCE(w.waqf_code, 0), COALESCE(w.anchor_x, 0.0), COALESCE(w.anchor_y, 0.0)
-         FROM mushaf_layout_optimized m
-         LEFT JOIN layout_waqfs w ON m.word_id = w.word_id
-         WHERE m.mushaf_word_id IS NOT NULL AND m.mushaf_word_id > 0;"
-    )?;
-    let mut rows_lk = stmt_lk.query([])?;
-    let mut mapped_mw_count = 0;
-    while let Some(row) = rows_lk.next()? {
-        let mw_id: u32 = row.get(0)?;
-        let db_arch_id: u32 = row.get(1)?;
-        let wc: u8 = row.get(2)?;
-        let ax: f64 = row.get(3)?;
-        let ay: f64 = row.get(4)?;
-
-        if let Some(&dense_id) = id_to_dense.get(&db_arch_id) {
-            let idx = mw_id as usize;
-            if idx < n_lookup {
-                lk_arch_ids[idx] = dense_id;
-                lk_ax[idx] = ax.round() as i16;
-                lk_ay[idx] = ay.round() as i16;
-                lk_waqf[idx] = wc;
-                mapped_mw_count += 1;
-            }
+    // 3. CALCUL DU NOMBRE MAX DE VERSETS PAR SOURATE (POUR DÉTECTER LES LIGNES DE FIN DE SOURATE)
+    println!("-> [3/5] Construction du layout QCF V4 et des métadonnées sémantiques...");
+    let mut surah_max_verse: HashMap<u16, u16> = HashMap::new();
+    {
+        let mut stmt_sv = conn.prepare(
+            "SELECT surah_number, MAX(verse_number) FROM mushaf_layout_optimized WHERE word_type = 'end' GROUP BY surah_number;"
+        )?;
+        let mut rows_sv = stmt_sv.query([])?;
+        while let Some(r) = rows_sv.next()? {
+            let s: u16 = r.get(0)?;
+            let mv: u16 = r.get(1)?;
+            surah_max_verse.insert(s, mv);
         }
     }
 
-    let mut uncompressed_lookup = Vec::with_capacity(n_lookup * 7);
-    for &v in &lk_arch_ids { uncompressed_lookup.extend_from_slice(&v.to_le_bytes()); }
-    for &v in &lk_ax { uncompressed_lookup.extend_from_slice(&v.to_le_bytes()); }
-    for &v in &lk_ay { uncompressed_lookup.extend_from_slice(&v.to_le_bytes()); }
-    uncompressed_lookup.extend_from_slice(&lk_waqf);
-
-    let compressed_lookup = zstd::encode_all(&uncompressed_lookup[..], 19).expect("Erreur Zstd lookup");
-    println!("   ✔ {} mushaf_words indexés ({:.1} Ko compressés).", mapped_mw_count, compressed_lookup.len() as f64 / 1024.0);
-
-    // 4. EXTRACTION DU LAYOUT COMPLET (POUR READ_QVEC / USAGE AUTONOME)
-    println!("-> [4/5] Extraction du layout des 604 pages...");
-    let mut page_index_table: Vec<PageIndexEntry> = Vec::new();
+    let mut page_index_table: Vec<PageIndexEntry> = Vec::with_capacity(604);
     let mut layout_bytes = Vec::new();
-    let mut total_words = 0;
-    let mut total_waqfs_found = 0;
+    let mut inst_ayah_or_surah: Vec<u16> = Vec::new();
+    let mut inst_word_idx: Vec<u8> = Vec::new();
+    let mut page_centered_masks: Vec<u16> = vec![0u16; 604];
 
-    for page in 1..=604 {
-        let mut stmt_layout = conn.prepare(
-            "SELECT m.archetype_id, m.line_number, m.word_position,
-                    COALESCE(w.waqf_code, 0), COALESCE(w.anchor_x, 0.0), COALESCE(w.anchor_y, 0.0)
-             FROM mushaf_layout_optimized m
-             LEFT JOIN layout_waqfs w ON m.word_id = w.word_id
-             WHERE m.page_number = ?
-             ORDER BY m.line_number ASC, m.word_position ASC;"
-        )?;
+    let mut sv_to_ayah_id: HashMap<(u16, u16), u16> = HashMap::new();
+    let mut ayah_surah_ids: Vec<u8> = vec![0u8];       // index 0 inutilisé
+    let mut ayah_verse_numbers: Vec<u16> = vec![0u16]; // index 0 inutilisé
+    let mut next_ayah_id: u16 = 1;
+    let mut last_ayah_id: u16 = 1;
+    let mut verse_word_counter: HashMap<u16, u8> = HashMap::new();
+
+    let mut total_words: u32 = 0;
+    let mut total_waqfs_found: u32 = 0;
+    let mut sajdah_count: u32 = 0;
+    let mut quarter_count: u32 = 0;
+
+    let mut stmt_layout = conn.prepare(
+        "SELECT m.archetype_id, m.line_number, m.word_position, m.word_type,
+                m.surah_number, m.verse_number, m.arabic_text,
+                COALESCE(w.waqf_code, 0), COALESCE(w.anchor_x, 0.0), COALESCE(w.anchor_y, 0.0)
+         FROM mushaf_layout_optimized m
+         LEFT JOIN layout_waqfs w ON m.word_id = w.word_id
+         WHERE m.page_number = ?
+         ORDER BY m.line_number ASC, m.word_position ASC;"
+    )?;
+
+    for page in 1..=604u16 {
         let mut rows_l = stmt_layout.query([page])?;
-        let page_offset = layout_bytes.len() as u32;
-        let mut page_word_count = 0;
+        let mut page_items: Vec<TempItem> = Vec::new();
         let mut max_line = 0u8;
 
         while let Some(row) = rows_l.next()? {
             let db_id: u32 = row.get(0)?;
             let line: u8 = row.get(1)?;
             let pos: u8 = row.get(2)?;
-            let waqf_code: u8 = row.get(3)?;
-            let ax: f64 = row.get(4)?;
-            let ay: f64 = row.get(5)?;
+            let wtype_str: String = row.get(3)?;
+            let surah_opt: Option<u16> = row.get(4)?;
+            let verse_opt: Option<u16> = row.get(5)?;
+            let arabic_opt: Option<String> = row.get(6)?;
+            let waqf_code: u8 = row.get(7)?;
+            let ax: f64 = row.get(8)?;
+            let ay: f64 = row.get(9)?;
 
             let dense_id = *id_to_dense.get(&db_id).expect("Archetype ID introuvable");
+            let adv_w = *dense_to_adv.get(&dense_id).unwrap_or(&1200.0);
+
+            let arabic_txt = arabic_opt.unwrap_or_default();
+            let wtype = match wtype_str.as_str() {
+                "word" => {
+                    if arabic_txt.trim_start().starts_with('#') {
+                        sajdah_count += 1;
+                        WTYPE_SAJDAH
+                    } else {
+                        WTYPE_WORD
+                    }
+                }
+                "end" => WTYPE_END,
+                "quarter" => {
+                    quarter_count += 1;
+                    WTYPE_QUARTER
+                }
+                "surah_header" => WTYPE_SURAH_HEADER,
+                "bismillah" => WTYPE_BISMILLAH,
+                other => panic!("word_type inconnu: {}", other),
+            };
+
             if waqf_code > 0 { total_waqfs_found += 1; }
 
-            let meta: u16 = (line as u16 & 0x0F) | ((pos as u16 & 0x3F) << 4) | ((waqf_code as u16 & 0x07) << 10);
+            let surah_num = surah_opt.unwrap_or(0);
+            let verse_num = verse_opt.unwrap_or(0);
+
+            let (ayah_or_surah, word_idx) = if wtype == WTYPE_SURAH_HEADER || wtype == WTYPE_BISMILLAH {
+                (surah_num, 255u8)
+            } else {
+                let ayah_id = if surah_num > 0 && verse_num > 0 {
+                    if let Some(&aid) = sv_to_ayah_id.get(&(surah_num, verse_num)) {
+                        aid
+                    } else {
+                        let aid = next_ayah_id;
+                        next_ayah_id += 1;
+                        sv_to_ayah_id.insert((surah_num, verse_num), aid);
+                        ayah_surah_ids.push(surah_num as u8);
+                        ayah_verse_numbers.push(verse_num);
+                        aid
+                    }
+                } else {
+                    last_ayah_id
+                };
+                last_ayah_id = ayah_id;
+
+                let widx = if wtype == WTYPE_WORD {
+                    let entry = verse_word_counter.entry(ayah_id).or_insert(0);
+                    let cur = *entry;
+                    *entry = cur.saturating_add(1);
+                    cur
+                } else {
+                    255u8
+                };
+                (ayah_id, widx)
+            };
+
+            if line > max_line { max_line = line; }
+            page_items.push(TempItem {
+                dense_id,
+                line,
+                pos,
+                wtype,
+                waqf_code,
+                ax: ax.round() as i16,
+                ay: ay.round() as i16,
+                surah_num,
+                verse_num,
+                ayah_or_surah,
+                word_idx,
+                adv_w,
+            });
+        }
+
+        // Calcul du masque is_centered 100% basé sur la géométrie QCF V4 (1441H)
+        let mut line_advs = [0.0f64; 16];
+        let mut line_is_hdr = [false; 16];
+        let mut line_ends_surah = [false; 16];
+        let mut line_present = [false; 16];
+
+        for it in &page_items {
+            let l = it.line as usize;
+            if l >= 1 && l <= 15 {
+                line_present[l] = true;
+                line_advs[l] += it.adv_w;
+                if it.wtype == WTYPE_SURAH_HEADER || it.wtype == WTYPE_BISMILLAH {
+                    line_is_hdr[l] = true;
+                }
+                if it.wtype == WTYPE_END && it.verse_num > 0 {
+                    if surah_max_verse.get(&it.surah_num) == Some(&it.verse_num) {
+                        line_ends_surah[l] = true;
+                    }
+                }
+            }
+        }
+
+        let mut page_max_adv = 0.0f64;
+        for l in 1..=15 {
+            if line_present[l] && !line_is_hdr[l] && line_advs[l] > page_max_adv {
+                page_max_adv = line_advs[l];
+            }
+        }
+
+        let mut c_mask = 0u16;
+        for l in 1..=15 {
+            if !line_present[l] { continue; }
+            let ratio = if page_max_adv > 0.0 { line_advs[l] / page_max_adv } else { 1.0 };
+            let centered = page <= 2
+                || line_is_hdr[l]
+                || ratio < 0.82
+                || (line_ends_surah[l] && ratio < 0.87);
+            if centered {
+                c_mask |= 1u16 << (l - 1);
+            }
+        }
+        page_centered_masks[(page - 1) as usize] = c_mask;
+
+        let page_offset = layout_bytes.len() as u32;
+        let page_word_count = page_items.len() as u16;
+        for it in &page_items {
+            let meta: u16 = (it.line as u16 & 0x0F)
+                | ((it.pos as u16 & 0x3F) << 4)
+                | ((it.waqf_code as u16 & 0x07) << 10)
+                | ((it.wtype as u16 & 0x07) << 13);
             let packed = PackedWordInstance {
-                archetype_id: dense_id,
+                archetype_id: it.dense_id,
                 packed_meta: meta,
-                anchor_x: ax.round() as i16,
-                anchor_y: ay.round() as i16,
+                anchor_x: it.ax,
+                anchor_y: it.ay,
             };
             unsafe {
-                let slice = std::slice::from_raw_parts(&packed as *const PackedWordInstance as *const u8, std::mem::size_of::<PackedWordInstance>());
+                let slice = std::slice::from_raw_parts(
+                    &packed as *const PackedWordInstance as *const u8,
+                    std::mem::size_of::<PackedWordInstance>(),
+                );
                 layout_bytes.extend_from_slice(slice);
             }
-            page_word_count += 1;
+            inst_ayah_or_surah.push(it.ayah_or_surah);
+            inst_word_idx.push(it.word_idx);
             total_words += 1;
-            if line > max_line { max_line = line; }
         }
-        page_index_table.push(PageIndexEntry { file_offset: page_offset, word_count: page_word_count, line_count: max_line, reserved: 0 });
+
+        page_index_table.push(PageIndexEntry {
+            file_offset: page_offset,
+            word_count: page_word_count,
+            line_count: max_line,
+            reserved: 0,
+        });
     }
 
+    let total_ayahs = (next_ayah_id - 1) as u32;
+    println!("   ✔ {} versets indexés | {} Sajdahs | {} Quarters.", total_ayahs, sajdah_count, quarter_count);
+
+    // 4. SÉRIALISATION & COMPRESSION DE LAYOUT_META (Alignement 16-bits d'abord pour TypedArrays JS)
+    println!("-> [4/5] Compression Zstd de layout_meta...");
+    let mut uncompressed_meta = Vec::with_capacity(
+        inst_ayah_or_surah.len() * 2
+            + page_centered_masks.len() * 2
+            + ayah_verse_numbers.len() * 2
+            + ayah_surah_ids.len()
+            + inst_word_idx.len(),
+    );
+    for &v in &inst_ayah_or_surah { uncompressed_meta.extend_from_slice(&v.to_le_bytes()); }
+    for &v in &page_centered_masks { uncompressed_meta.extend_from_slice(&v.to_le_bytes()); }
+    for &v in &ayah_verse_numbers { uncompressed_meta.extend_from_slice(&v.to_le_bytes()); }
+    uncompressed_meta.extend_from_slice(&ayah_surah_ids);
+    uncompressed_meta.extend_from_slice(&inst_word_idx);
+
+    let compressed_meta = zstd::encode_all(&uncompressed_meta[..], 19).expect("Erreur Zstd meta");
+    println!(
+        "   ✔ layout_meta : {:.1} Ko -> {:.1} Ko compressés.",
+        uncompressed_meta.len() as f64 / 1024.0,
+        compressed_meta.len() as f64 / 1024.0
+    );
+
     // 5. ASSEMBLAGE FINAL
-    println!("-> [5/5] Assemblage de qcf4_lite.qvec (v6)...");
-    let out_path = Path::new("../qcf4_lite.qvec");
+    println!("-> [5/5] Assemblage de qcf4_lite_v7.qvec (v7)...");
+    let out_path = Path::new("../qcf4_lite_v7.qvec");
     let out_file = File::create(out_path)?;
     let mut writer = BufWriter::new(out_file);
 
@@ -298,8 +458,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let glyph_index_offset = page_index_offset + (page_index_table.len() * std::mem::size_of::<PageIndexEntry>()) as u32;
     let waqf_glyphs_offset = glyph_index_offset + (glyph_offsets.len() * 4) as u32;
     let geom_data_offset = waqf_glyphs_offset + waqf_glyphs_bytes.len() as u32;
-    let word_lookup_offset = geom_data_offset + compressed_geom.len() as u32;
-    let layout_data_offset = word_lookup_offset + compressed_lookup.len() as u32;
+    let layout_meta_offset = geom_data_offset + compressed_geom.len() as u32;
+    let layout_data_offset = layout_meta_offset + compressed_meta.len() as u32;
 
     let header = QVecHeader {
         magic: *MAGIC,
@@ -308,19 +468,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         total_archetypes: dense_counter as u32,
         total_layout_words: total_words,
         total_waqfs: total_waqfs_found,
-        max_mushaf_word_id: max_mw_id,
+        total_ayahs,
         upm: 2048,
         flags: 0x01,
         page_index_offset,
         glyph_index_offset,
         waqf_glyphs_offset,
         geom_data_offset,
-        word_lookup_offset,
+        layout_meta_offset,
         layout_data_offset,
         compressed_geom_size: compressed_geom.len() as u32,
         uncompressed_geom_size: uncompressed_geom.len() as u32,
-        compressed_lookup_size: compressed_lookup.len() as u32,
-        uncompressed_lookup_size: uncompressed_lookup.len() as u32,
+        compressed_meta_size: compressed_meta.len() as u32,
+        uncompressed_meta_size: uncompressed_meta.len() as u32,
         padding: [0; 12],
     };
 
@@ -337,13 +497,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     for off in &glyph_offsets { writer.write_all(&off.to_le_bytes())?; }
     writer.write_all(&waqf_glyphs_bytes)?;
     writer.write_all(&compressed_geom)?;
-    writer.write_all(&compressed_lookup)?;
+    writer.write_all(&compressed_meta)?;
     writer.write_all(&layout_bytes)?;
     writer.flush()?;
 
     let final_size = std::fs::metadata(out_path)?.len();
     println!("-------------------------------------------------------------------------------------");
-    println!("🎉 BINAIRE QVEC v6 COMPILÉ EN {:.2?} ! TAILLE : {:.2} Mo", t0.elapsed(), final_size as f64 / 1_048_576.0);
+    println!("🎉 BINAIRE QVEC v7 COMPILÉ EN {:.2?} ! TAILLE : {:.2} Mo", t0.elapsed(), final_size as f64 / 1_048_576.0);
     println!("=====================================================================================");
     Ok(())
 }
